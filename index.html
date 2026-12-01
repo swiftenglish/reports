@@ -105,9 +105,9 @@
       <div class="bar">STAFF ACCESS</div>
       <div class="content">
         <h2>Welcome to Swift English</h2>
-        <p class="note">Enter the school's staff access code. Reports are saved as PDFs to the school's configured Google Drive folder.</p>
+        <p class="note">Enter your individual staff access code. Reports are saved as PDFs to the school's configured Google Drive folder.</p>
         <div id="loginError" class="alert" role="alert"></div>
-        <div class="field"><label for="accessCode">Staff access code</label><input id="accessCode" type="password" autocomplete="off" placeholder="Enter staff access code"></div>
+        <div class="field"><label for="accessCode">Individual staff access code</label><input id="accessCode" type="password" autocomplete="current-password" placeholder="Enter your individual code"></div>
         <button type="button" id="loginButton">Open reporting portal</button>
       </div>
     </div>
@@ -116,6 +116,8 @@
       <nav class="tabs" aria-label="Report sections">
         <button type="button" id="createTab" class="tab active" aria-current="page">Create Report</button>
         <button type="button" id="registerTab" class="tab">Report Register</button>
+        <span id="staffIdentity" class="note" style="margin-left:auto;align-self:center"></span>
+        <button type="button" id="logoutButton" class="secondary">Sign out</button>
       </nav>
 
       <div id="createView" class="layout">
@@ -142,7 +144,7 @@
               <p><strong>Requires Improvement:</strong> Necesita mejorar · El progreso está por debajo de lo esperado.</p>
               <p><strong>Not Yet Assessed:</strong> Aún no evaluado · No existen evidencias suficientes.</p>
             </details>
-            <div class="draft"><input id="rememberDraft" type="checkbox"><label for="rememberDraft">Remember this draft in this browser tab (cleared when the tab closes)</label></div>
+            <div class="draft" style="display:none" aria-hidden="true"><input id="rememberDraft" type="checkbox"><label for="rememberDraft">Remember this draft in this browser tab (cleared when the tab closes)</label></div>
           </div>
           <div class="actions">
             <button type="button" id="generateButton">Generate &amp; save PDF</button>
@@ -207,7 +209,12 @@
   <script>
     (function () {
       'use strict';
-      let accessCode = '';
+      let accessCode = ''; // session token only after sign-in
+      let expiresAt = 0;
+      let expiryTimer = null;
+      let revisionRequested = false;
+      let signingOut = false;
+      let formWired = false;
       let config = null;
       let pdfUrl = null;
       let submissionId = null;
@@ -215,6 +222,7 @@
       let registerLoading = false;
       let registerOpened = false;
       const draftKey = 'swift-winter-v2-session-draft';
+      try { sessionStorage.removeItem(draftKey); } catch (_) {}
       const $ = id => document.getElementById(id);
       const value = id => $(id).value.trim();
       const allAssessments = () => config.engagement.concat(config.language);
@@ -227,8 +235,9 @@
       async function callServer(functionName, ...args) {
         const actions = {
           authenticate: () => ({ action: 'authenticate', staffCode: args[0] }),
-          listReports: () => ({ action: 'listReports', staffCode: args[0], filters: args[1] || {} }),
-          generateReport: () => ({ action: 'generateReport', report: args[0], staffCode: args[1], options: args[2] || {} })
+          listReports: () => ({ action: 'listReports', sessionToken: args[0], filters: args[1] || {} }),
+          generateReport: () => ({ action: 'generateReport', report: args[0], sessionToken: args[1], options: args[2] || {} }),
+          logout: () => ({ action: 'logout', sessionToken: args[0] })
         };
         if (!Object.prototype.hasOwnProperty.call(actions, functionName)) {
           throw new Error('Unsupported server operation.');
@@ -271,15 +280,16 @@
         $('revisionButton').style.display = 'none';
       }
       function onEdit() {
-        if (busy) return;
+        if (busy || signingOut || !config) return;
         submissionId = null;
+        revisionRequested = false;
         clearOutput();
         updateSummary();
         saveDraft();
       }
       function setBusy(flag) {
         busy = flag;
-        document.querySelectorAll('#workspace input,#workspace select,#workspace button').forEach(node => { node.disabled = flag; });
+        document.querySelectorAll('#workspace input,#workspace select,#workspace button').forEach(node => { node.disabled = flag && node.id !== 'logoutButton'; });
       }
       function makeDropdown(item) {
         const row = document.createElement('div'); row.className = 'rating-row';
@@ -294,6 +304,8 @@
         return row;
       }
       function initializeForm() {
+        ['engagement','language','level'].forEach(id => $(id).replaceChildren());
+        $('period').value = 'Winter term';
         config.engagement.forEach(item => $('engagement').appendChild(makeDropdown(item)));
         config.language.forEach(item => $('language').appendChild(makeDropdown(item)));
         config.levels.forEach(level => {
@@ -302,13 +314,13 @@
         $('level').value = config.defaultLevel;
         $('date').value = config.defaultDate;
         $('folderName').textContent = config.folderName;
-        ['student','level','teacher','date','group','period'].forEach(id => {
-          $(id).addEventListener('input', onEdit);
-          $(id).addEventListener('change', onEdit);
-        });
-        $('rememberDraft').addEventListener('change', () => {
-          if ($('rememberDraft').checked) saveDraft(); else deleteDraft();
-        });
+        if (!formWired) {
+          ['student','level','teacher','date','group','period'].forEach(id => {
+            $(id).addEventListener('input', onEdit);
+            $(id).addEventListener('change', onEdit);
+          });
+          formWired = true;
+        }
         restoreDraft();
         updateSummary();
       }
@@ -340,43 +352,66 @@
         $('progressFill').style.width = `${done * 10}%`;
         $('readyStatus').textContent = validateClient(collectReport()) ? 'Complete the form' : 'Ready to generate';
       }
-      function saveDraft() {
-        if (!$('rememberDraft').checked) return;
-        try { sessionStorage.setItem(draftKey, JSON.stringify(collectReport())); }
-        catch (e) { message('notice', 'Your browser did not allow this tab to remember a draft.'); }
+      function saveDraft() { /* Confidential student data stays in memory only. */ }
+      function deleteDraft() { try { sessionStorage.removeItem(draftKey); } catch (_) {} }
+      function restoreDraft() { deleteDraft(); }
+      function expired(error) { return /Session expired or revoked/i.test(error && error.message || ''); }
+      async function signOut(reason) {
+        if (signingOut) return;
+        signingOut = true;
+        const token = accessCode;
+        accessCode = ''; config = null; expiresAt = 0; clearTimeout(expiryTimer);
+        clearOutput(); deleteDraft();
+        document.querySelectorAll('#workspace input, #workspace select').forEach(el => { el.value = ''; });
+        $('registerRows').replaceChildren();
+        ['filterTeacher','filterGroup','filterLevel','filterPeriod'].forEach(id => $(id).replaceChildren());
+        $('driveLink').removeAttribute('href');
+        ['notice','registerNotice','savedWarning'].forEach(id => message(id,''));
+        $('registerBusy').textContent = ''; $('busyStatus').textContent = 'All ten assessments are required.';
+        $('progressFill').style.width = '0%';
+        $('folderName').textContent = '';
+        submissionId = null; revisionRequested = false; registerOpened = false; registerLoading = false;
+        setBusy(false); setView('create');
+        ['summaryStudent','summaryDetails','summaryGroup','summaryCount','readyStatus','staffIdentity','savedName','statTotal','statMatched','statGroups','listCount'].forEach(id => { $(id).textContent = ''; });
+        $('workspace').style.display = 'none';
+        $('login').style.display = 'block';
+        $('accessCode').value = '';
+        $('loginButton').disabled = true;
+        message('loginError', reason || 'Signing out…');
+        // Clear the screen immediately; revocation is attempted even if the network is unavailable.
+        try { if (token) await Promise.race([callServer('logout', token), new Promise(resolve => setTimeout(resolve, 2500))]); } catch (_) {}
+        signingOut = false;
+        $('loginButton').disabled = false;
+        message('loginError', reason || '');
+        $('accessCode').focus();
       }
-      function deleteDraft() {
-        try { sessionStorage.removeItem(draftKey); } catch (e) { /* Storage may be disabled. */ }
-      }
-      function restoreDraft() {
-        let draft = null;
-        try { draft = JSON.parse(sessionStorage.getItem(draftKey) || 'null'); } catch (e) { deleteDraft(); }
-        if (!draft || typeof draft !== 'object') return;
-        const allowedLevels = config.levels;
-        ['student','teacher','group','period','date'].forEach(id => {
-          if (typeof draft[id] === 'string') $(id).value = draft[id];
-        });
-        if (allowedLevels.includes(draft.level)) $('level').value = draft.level;
-        allAssessments().forEach(item => {
-          const select = $('grade-' + item.key);
-          const selected = draft.assessments && draft.assessments[item.key];
-          if (config.descriptors.includes(selected)) select.value = selected;
-          select.classList.toggle('unset', !select.value);
-        });
-        $('rememberDraft').checked = true;
-      }
+      function checkExpiry() { if (accessCode && Date.now() >= expiresAt) signOut('Session expired. Sign in again.'); }
+      window.addEventListener('focus', checkExpiry);
+      document.addEventListener('visibilitychange', checkExpiry);
+      window.addEventListener('pageshow', e => { if (e.persisted && accessCode) signOut('Sign in again.'); });
       async function login() {
-        const code = $('accessCode').value;
+        if ($('loginButton').disabled || signingOut) return;
+        const code = $('accessCode').value.trim();
         if (!code) { message('loginError', 'Please enter your staff access code.'); return; }
         $('loginButton').disabled = true;
         message('loginError', '');
         try {
           config = await callServer('authenticate', code);
-          accessCode = code;
+          if (!config || typeof config.sessionToken !== 'string' || !Number.isFinite(config.expiresAt) || !['admin','teacher'].includes(config.role)) throw new Error('Backend upgrade required. Contact the administrator.');
+          accessCode = config.sessionToken;
+          expiresAt = config.expiresAt;
+          expiryTimer = setTimeout(checkExpiry, Math.max(0, expiresAt - Date.now()));
           $('accessCode').value = '';
           initializeForm();
+          $('staffIdentity').textContent = config.staffName + (config.role === 'admin' ? ' · Administrator' : ' · Teacher');
+          $('teacher').value = config.staffName;
+          $('teacher').readOnly = config.role === 'teacher';
+          updateSummary();
           $('login').style.display = 'none'; $('workspace').style.display = 'block';
-        } catch (error) { message('loginError', error.message || String(error)); }
+        } catch (error) {
+          if (accessCode) { await signOut(error.message || String(error)); }
+          else { config = null; message('loginError', error.message || String(error)); }
+        }
         finally { $('loginButton').disabled = false; }
       }
       function asBlob(base64) {
@@ -391,10 +426,13 @@
         return new Blob(chunks, {type:'application/pdf'});
       }
       async function generate(allowRevision) {
-        if (busy) return;
+        if (busy || signingOut) return;
+        checkExpiry(); if (signingOut) return;
+        if (allowRevision && !revisionRequested) { submissionId = null; revisionRequested = true; }
         const report = collectReport();
         const error = validateClient(report);
         if (error) { message('notice', error); return; }
+        const requestToken = accessCode;
         const thisSubmission = submissionId || makeId();
         submissionId = thisSubmission;
         message('notice', '');
@@ -402,7 +440,9 @@
         setBusy(true);
         $('busyStatus').textContent = 'Creating the PDF and saving to Google Drive...';
         try {
-          const created = await callServer('generateReport', report, accessCode, {submissionId:thisSubmission,allowRevision:!!allowRevision});
+          const created = await callServer('generateReport', report, requestToken, {submissionId:thisSubmission,allowRevision:revisionRequested});
+          if (signingOut || accessCode !== requestToken) return;
+          submissionId = null; revisionRequested = false;
           pdfUrl = URL.createObjectURL(asBlob(created.pdfBase64));
           $('savedName').textContent = created.name;
           $('downloadLink').href = pdfUrl;
@@ -419,9 +459,11 @@
             registerOpened = false; // Reload newly created reports on next register visit.
           }
         } catch (ex) {
+          if (signingOut || accessCode !== requestToken) return;
+          if (expired(ex)) { signOut('Session expired. Sign in again.'); return; }
           message('notice', ex.message || String(ex));
           $('busyStatus').textContent = 'Please review the issue before retrying.';
-        } finally { setBusy(false); }
+        } finally { if (accessCode === requestToken) setBusy(false); }
       }
       function nextStudent() {
         if (busy) return;
@@ -434,6 +476,7 @@
           const select = $('grade-' + item.key); select.value = ''; select.classList.add('unset');
         });
         submissionId = null;
+        revisionRequested = false;
         clearOutput();
         message('notice', '');
         $('busyStatus').textContent = 'Ready for the next student.';
@@ -444,6 +487,7 @@
       function resetAll() {
         if (busy || !confirm('Reset all report fields, including teacher and group?')) return;
         ['student','teacher','group'].forEach(id => $(id).value = '');
+        $('teacher').value = config.staffName;
         $('level').value = config.defaultLevel;
         $('date').value = config.defaultDate;
         $('period').value = 'Winter term';
@@ -451,6 +495,7 @@
           const select = $('grade-' + item.key); select.value = ''; select.classList.add('unset');
         });
         submissionId = null;
+        revisionRequested = false;
         clearOutput();
         message('notice', '');
         $('busyStatus').textContent = 'All ten assessments are required.';
@@ -519,7 +564,9 @@
         $('listCount').textContent = `Showing ${result.shown} of ${result.matched} matching reports${result.shown < result.matched ? ' — use filters to narrow results.' : '.'}`;
       }
       async function loadRegister() {
-        if (registerLoading) return;
+        if (registerLoading || signingOut) return;
+        checkExpiry(); if (signingOut) return;
+        const requestToken = accessCode;
         registerLoading = true;
         $('registerBusy').textContent = 'Loading reports...';
         message('registerNotice', '');
@@ -528,16 +575,20 @@
           period:value('filterPeriod'),search:value('filterSearch')
         };
         try {
-          const data = await callServer('listReports', accessCode, filters);
+          const data = await callServer('listReports', requestToken, filters);
+          if (signingOut || accessCode !== requestToken) return;
           renderRegister(data);
           registerOpened = true;
           $('registerBusy').textContent = '';
         } catch (e) {
+          if (signingOut || accessCode !== requestToken) return;
+          if (expired(e)) { signOut('Session expired. Sign in again.'); return; }
           message('registerNotice', e.message || String(e));
           $('registerBusy').textContent = 'Could not load reports.';
-        } finally { registerLoading = false; }
+        } finally { if (accessCode === requestToken) registerLoading = false; }
       }
       $('loginButton').addEventListener('click', login);
+      $('logoutButton').addEventListener('click', () => signOut());
       $('accessCode').addEventListener('keydown', e => { if (e.key === 'Enter') login(); });
       $('createTab').addEventListener('click', () => setView('create'));
       $('registerTab').addEventListener('click', () => setView('register'));
